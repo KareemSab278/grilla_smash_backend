@@ -285,6 +285,9 @@ WHERE m.active
 `;
 
 const getOrderByIdQuery: string = `SELECT * FROM orders WHERE id = $1;`;
+const lockOrderPaymentReferenceQuery: string = `SELECT pg_advisory_xact_lock(hashtext($1));`;
+const getOrderByPaymentReferenceQuery: string = `SELECT * FROM orders WHERE payment_reference = $1 LIMIT 1;`;
+const getStripeOrderDraftQuery: string = `SELECT * FROM stripe_order_drafts WHERE payment_intent_id = $1;`;
 
 const getOrderEmailTargetQuery: string = `SELECT order_number, customer_email FROM orders WHERE id = $1;`;
 
@@ -343,6 +346,9 @@ export const GET = {
         ORDER_PRICING_GROUPS: getOrderPricingGroupsQuery,
         ORDER_PRICING_MODIFIERS: getOrderPricingModifiersQuery,
         ORDER_BY_ID: getOrderByIdQuery,
+        LOCK_ORDER_PAYMENT_REFERENCE: lockOrderPaymentReferenceQuery,
+        ORDER_BY_PAYMENT_REFERENCE: getOrderByPaymentReferenceQuery,
+        STRIPE_ORDER_DRAFT: getStripeOrderDraftQuery,
         ORDER_EMAIL_TARGET: getOrderEmailTargetQuery,
         LOCK_BRANCH_ORDERS: lockBranchOrdersQuery,
     }

@@ -364,8 +364,7 @@ export const insertItems = async (db: Db, orderId: string, items: readonly Price
 
 // ========================================
 
-const createOrder = async (req: Request, res: Response<CreateOrderResponse>): Promise<void> => {
-    const data = parseInput(orderCreateSchema, req.body);
+const insertOrder = async (data: OrderCreate): Promise<{ order: OrderRow; inserted: boolean }> => {
     const payRef = data.payment?.payment_reference;
 
     orderLog("create.received", {
@@ -394,7 +393,13 @@ const createOrder = async (req: Request, res: Response<CreateOrderResponse>): Pr
         ({ feePence: deliveryFee } = await calculateDeliveryPricing(branch, deliveryAddress));
     }
 
-    const created = await transaction(async tx => {
+    const result = await transaction(async tx => {
+        if (payRef) {
+            await dbRun(tx, QUERIES.GET.LOCK_ORDER_PAYMENT_REFERENCE, [payRef]);
+            const existing = await dbGet<OrderRow>(tx, QUERIES.GET.ORDER_BY_PAYMENT_REFERENCE, [payRef]);
+            if (existing) return { order: existing, inserted: false };
+        }
+
         await assertBranchExists(tx, data.branch_id);
         const business = requireRow(
             await dbGet<{ currency: string }>(tx, QUERIES.GET.BUSINESS),
@@ -467,7 +472,7 @@ const createOrder = async (req: Request, res: Response<CreateOrderResponse>): Pr
             ]);
         }
 
-        return order;
+        return { order, inserted: true };
     }).catch((err: unknown) => {
         if (CONFIG.isDevelopment) {
             console.error("[orders] db.transaction.failed", {
@@ -478,6 +483,9 @@ const createOrder = async (req: Request, res: Response<CreateOrderResponse>): Pr
         throw err;
     });
 
+    if (!result.inserted) return result;
+
+    const created = result.order;
     orderLog("db.insert.committed", {
         branchId: data.branch_id,
         orderId: created.id,
@@ -488,12 +496,40 @@ const createOrder = async (req: Request, res: Response<CreateOrderResponse>): Pr
     notifyKdsOfNewOrder(created);
     notifyOrderStatus(created.id, created.status);
 
+    return result;
+};
+
+export const insertPaidOrder = async (orderPayload: unknown, paymentIntentId: string): Promise<CreateOrderResponse> => {
+    const payload =
+        typeof orderPayload === "object" && orderPayload !== null && !Array.isArray(orderPayload)
+            ? orderPayload
+            : {};
+    const data = parseInput(orderCreateSchema, {
+        ...payload,
+        payment: { provider: "stripe", payment_reference: paymentIntentId },
+    });
+    const { order } = await insertOrder(data);
+
+    return {
+        order_id: order.id,
+        order_number: order.order_number,
+        subtotal: order.subtotal,
+        discount: order.discount,
+        total: order.total,
+        message: "Order created successfully",
+    };
+};
+
+const createOrder = async (req: Request, res: Response<CreateOrderResponse>): Promise<void> => {
+    const data = parseInput(orderCreateSchema, req.body);
+    const { order } = await insertOrder(data);
+
     res.status(201).json({
-        order_id: created.id,
-        order_number: created.order_number,
-        subtotal: created.subtotal,
-        discount: created.discount,
-        total: created.total,
+        order_id: order.id,
+        order_number: order.order_number,
+        subtotal: order.subtotal,
+        discount: order.discount,
+        total: order.total,
         message: "Order created successfully",
     });
 };

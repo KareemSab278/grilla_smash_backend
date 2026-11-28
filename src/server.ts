@@ -35,6 +35,7 @@ import mealUpgrades from "./requestHandlers/mealUpgrades";
 import orders from "./requestHandlers/orders";
 import delivery from "./requestHandlers/delivery";
 import payment from "./requestHandlers/payment";
+import stripeWebhook from "./requestHandlers/stripeWebhook";
 import users from "./requestHandlers/users";
 import images from "./requestHandlers/images";
 import kdsNotifications from "./requestHandlers/kdsNotifications";
@@ -47,6 +48,7 @@ const app = express();
 app.disable("x-powered-by");
 
 app.use(cors({ origin: CONFIG.corsOrigins, credentials: true }));
+app.use(stripeWebhook);
 app.use(rateLimiterMiddleware);
 app.use(express.json({ limit: "1mb" }));
 

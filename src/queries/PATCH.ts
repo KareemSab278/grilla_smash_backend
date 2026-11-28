@@ -21,6 +21,12 @@ WHERE id = $1
 RETURNING id, status, refund_reason;
 `;
 
+const completeStripeOrderDraftQuery: string = `
+UPDATE stripe_order_drafts
+SET order_payload = NULL, order_id = $2
+WHERE payment_intent_id = $1;
+`;
+
 const deactivateKdsNotificationQuery: string = `
 UPDATE kds_notifications
 SET active = FALSE, updated_at = NOW()
@@ -71,6 +77,7 @@ export const PATCH = {
     ORDER_REFUND: refundOrderQuery,
     BRANCH_OPENING_HOURS: updateBranchOpeningHoursQuery,
     ORDER_STATUS: updateOrderStatusQuery,
+    COMPLETE_STRIPE_ORDER_DRAFT: completeStripeOrderDraftQuery,
     KDS_NOTIFICATION_DEACTIVATE: deactivateKdsNotificationQuery,
     PURGE_OLD_CUSTOMER_DATA: purgeOldCustomerDataQuery,
 };

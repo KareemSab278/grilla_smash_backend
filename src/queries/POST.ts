@@ -172,6 +172,11 @@ INSERT INTO payments (id, order_id, provider, provider_payment_id, amount, curre
 VALUES ($1, $2, $3, $4, $5, $6, 'PENDING');
 `;
 
+const createStripeOrderDraftQuery: string = `
+INSERT INTO stripe_order_drafts (payment_intent_id, order_payload, amount, currency)
+VALUES ($1, $2::jsonb, $3, $4);
+`;
+
 export const POST = {
     BUSINESS: createBusinessQuery,
     USER: createUserQuery,
@@ -192,4 +197,5 @@ export const POST = {
     ORDER_OFFER: createOrderOfferQuery,
     ORDER_ITEM_MODIFIER: createOrderItemModifierQuery,
     PAYMENT: createPaymentQuery,
+    STRIPE_ORDER_DRAFT: createStripeOrderDraftQuery,
 };

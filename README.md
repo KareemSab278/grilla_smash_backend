@@ -83,7 +83,8 @@ DB_POOL_MAX=10
 CORS_ORIGINS=*
 BRANCH_SETTINGS_AUTH_ENABLED=false
 PURGE_INTERVAL_HRS=12
-STRIPE_SECRET_TEST_KEY=sk_test_...
+STRIPE_SECRET_KEY=sk_test_...
+STRIPE_WEBHOOK_SECRET=whsec_...
 RESEND_API_KEY=re_...
 ```
 
@@ -127,7 +128,8 @@ Read once at startup by [`src/config.ts`](./src/config.ts). A missing or invalid
 | `PURGE_INTERVAL_HRS` | no | `12` | Minimum hours between customer-data purges per branch (integer 1–720). The scheduler checks once an hour, starting one hour after startup. Each branch is purged during its closed hours in `Europe/London`; if the next closed time is over 12 hours away, its purge runs immediately. |
 | `CORS_ORIGINS` | no | `127.0.0.1` / `localhost` on ports 3000 and 3001 | Comma separated list of allowed browser origins, or `*` to allow any browser origin in dev. |
 | `BRANCH_SETTINGS_AUTH_ENABLED` | no | `false` | Turn branch-setting auth on when you have users/roles wired in. Leave it off for local development. |
-| `STRIPE_SECRET_TEST_KEY` | yes | none | Stripe secret key. Stripe is the default payment provider. |
+| `STRIPE_SECRET_KEY` | yes | none | Stripe secret key. Stripe is the default payment provider. |
+| `STRIPE_WEBHOOK_SECRET` | no (required for Stripe order insertion) | none | Signing secret for the `payment_intent.succeeded` webhook endpoint. |
 | `USE_STRIPE` | no | `true` | Set to `false` to route the payment endpoints through Shift4 instead of Stripe. |
 | `SHIFT4_SECRET_KEY` | no | none | Shift4 secret key. Required when `USE_STRIPE=false`; otherwise Shift4 is not used. |
 | `GOOGLE_MAPS_API_KEY` | required for delivery | none | Google Maps Geocoding and Routes API key. Used to calculate driving distance and enforce delivery range. |
@@ -840,7 +842,27 @@ Stripe is the default provider. Set `USE_STRIPE=false` to use Shift4 instead (50
 | POST | `/payments/checkout-callback` | Stripe body: `paymentIntentId`; Shift4 body: `shift4ChargeId`. Retrieves the payment status from the selected provider |
 | POST | `/payments/stripe/charge` | Stripe-only charge; body: `amount`, `currency`, `paymentMethodId` |
 | GET | `/payments/stripe/checkout-session` or `/payments/stripe-checkout-session` | Stripe-only PaymentIntent creation; returns `{ success, clientSecret }` |
+| POST | `/payments/stripe-checkout-session` | Creates a PaymentIntent and saves the submitted `order` payload as a server-side draft; body: `{ "amount": 1250, "currency": "GBP", "order": { ... } }` |
+| POST | `/payments/stripe/webhook` | Stripe-only webhook; configure Stripe to send `payment_intent.succeeded` events here. The backend verifies the signature, inserts the saved order draft, and acknowledges duplicate deliveries idempotently. |
 | POST | `/payments/stripe/checkout-callback` | Stripe-only status lookup; accepts a `paymentIntentId` or `stripeSessionId` |
+
+#### Stripe storefront order flow
+
+This flow uses a server-side draft to connect a Stripe PaymentIntent to the order that should be created after payment. Apply `migrations/20261128_stripe_order_webhook.sql`, set `STRIPE_WEBHOOK_SECRET`, and configure a Stripe webhook endpoint at `https://<backend-host>/payments/stripe/webhook` subscribed to `payment_intent.succeeded`. The checkout endpoint returns an error until the webhook signing secret is configured.
+
+1. **Start checkout.** The storefront calls `POST /payments/stripe-checkout-session` with an `amount`, `currency`, and complete `order` payload. `amount` is in minor units when sent as a number (`1250` means 1,250 pence); strings follow the amount normalization described above. The order payload is validated with the same schema as `POST /orders`.
+2. **Create and save the payment draft.** The backend creates a Stripe PaymentIntent, then stores the validated order payload, amount, and currency in `stripe_order_drafts`, keyed by the PaymentIntent ID. It returns the PaymentIntent's `clientSecret` to the storefront. If saving the draft fails after the PaymentIntent was created, the backend attempts to cancel that PaymentIntent.
+3. **Collect payment.** The storefront confirms the PaymentIntent with Stripe using the returned `clientSecret`. The storefront should not create the paid order based only on the browser's payment result; Stripe's signed webhook is the server-side signal used by this flow.
+4. **Verify the webhook.** Stripe posts `payment_intent.succeeded` to `/payments/stripe/webhook`. This route is mounted before the normal JSON body parser and reads the raw request body, which Stripe's signature verification requires. The backend verifies the `stripe-signature` header with `STRIPE_WEBHOOK_SECRET`. Missing configuration returns `503`; a missing or invalid signature returns `400`. Other event types are acknowledged with `200` and ignored.
+5. **Create the order.** For a successful payment event, the backend looks up the saved draft by PaymentIntent ID. It checks that Stripe's received amount and currency match the values saved with that draft, then inserts the order using the existing server-side product, modifier, offer, and delivery pricing logic. The PaymentIntent ID is saved as the order's payment reference.
+6. **Mark the draft complete.** After insertion, the backend saves the new order ID on the draft and clears its `order_payload`. A repeated webhook for a completed draft returns the existing order ID. If delivery fails before completion, the handler returns `500` so Stripe can retry; order insertion also checks for an existing order with the same payment reference to avoid creating a second order if a retry follows a successful insert.
+
+**Important current limitations:**
+
+- The checkout request currently supplies `amount` and `currency`; the webhook only checks them against the saved draft. It does **not** compare them with the total calculated from the order payload or enforce the business currency. Treat this as a payment-validation gap: the backend must derive or verify the payable amount and currency against its server-priced order before this flow can be relied on to prevent underpayment or currency mismatches.
+- `POST /orders` is a separate legacy order-creation route, not a Stripe payment-verification endpoint. It accepts a payment reference from the request and can create an order without checking with Stripe that the PaymentIntent succeeded. A matching reference prevents a duplicate only if the webhook has already inserted the order; do not use this route as proof of payment.
+- The order/payment row created by the webhook currently keeps `payments.status` as `PENDING`; the webhook does not update it to a paid status.
+- Drafts that never receive a successful payment retain their order payload, including customer details. There is currently no expiry or cleanup process for abandoned drafts.
 
 Success responses are `{ success, charge_id, amount, currency, status }` where `status` is `200` when paid and `402` when not.
 
@@ -980,7 +1002,7 @@ Nothing extra to send. Each rule of an active `BUY_X_GET_Y` offer means "buy `qu
 
 - Full authentication / roles. The branch-setting routes have a temporary id-based Bearer token gate, but the intended design is still Supabase Auth JWTs verified against `SUPABASE_JWKS_URL`, with admin / manager roles for write routes and per branch access for the KDS.
 - Configurable `BUY_X_GET_Y` (the offer has no fields for X and Y, so Y is always 1 free unit of the same rule's products).
-- Payment verification. A `payment` on an order is only recorded as `PENDING`, nothing confirms it with Stripe or another provider.
+- Payment-table status updates. Successful Stripe webhooks insert storefront orders, but the existing `payments.status` value is not yet advanced from `PENDING`.
 - A login endpoint for the `users` table (passwords can be set and reset, but nothing checks them yet).
 - A `/deals` resource. The word "deal" in the old project maps to **offers** here.
 - Delivery fee configuration. `delivery_fee` is currently supplied by the client, there is no per branch setting to calculate it.

@@ -13,12 +13,12 @@ import { REFUND } from "../payment/stripeRefunding";
 import { badRequest, conflict, HttpError } from "../helpers/errors";
 import { normalizeAmount, buildCheckoutRequest, getRequiredRow, orNull, requireRow } from "../helpers/helpers";
 import { QUERIES } from "../queries/queries";
-import sql, { dbGet } from "../database/db";
+import sql, { dbGet, dbRun } from "../database/db";
 import { notifyOrderRefund } from "../notifications/orderEmails";
 import type { OrderRow } from "../types";
 import { requireBranchManager } from "../middleware/requireBranchManager";
 import { parseInput } from "../middleware/validate";
-import { refundFullSchema, refundPartialSchema } from "../database/schemas";
+import { orderCreateSchema, refundFullSchema, refundPartialSchema } from "../database/schemas";
 
 const router = express.Router();
 router.post("/refund/full", async (req, res) => await fullRefund(req, res));
@@ -29,6 +29,7 @@ router.post("/payments/checkout-callback", async (req, res) => await getCheckout
 router.post("/payments/stripe/charge", async (req, res) => await handleStripeCharge(req, res));
 router.get("/payments/stripe/checkout-session", async (req, res) => await getStripeCheckoutSession(req, res));
 router.get("/payments/stripe-checkout-session", async (req, res) => await getStripeCheckoutSession(req, res));
+router.post("/payments/stripe-checkout-session", async (req, res) => await createStripeOrderCheckout(req, res));
 router.post("/payments/stripe/checkout-callback", async (req, res) => await getStripeCheckoutCallback(req, res));
 
 // ========================================
@@ -255,6 +256,59 @@ const getStripeCheckoutSession = async (req: Request, res: Response) => {
     } catch (err) {
         stripeLog("payment_intent.create.failed", stripeErrorDetails(err));
         return errorResponse(res, "Unable to create Stripe checkout session.", err);
+    }
+};
+
+const createStripeOrderCheckout = async (req: Request, res: Response) => {
+    let paymentIntentId: string | undefined;
+
+    try {
+        if (!CONFIG.stripeWebhookSecret) {
+            throw new HttpError(503, "Stripe order webhook is not configured");
+        }
+
+        const { amount, currency = "GBP", order } = req.body as {
+            amount?: string | number;
+            currency?: string;
+            order?: unknown;
+        };
+        const normalizedAmount = normalizeAmount(amount);
+        if (typeof currency !== "string" || !/^[a-z]{3}$/i.test(currency)) {
+            throw badRequest("Currency must be a three-letter code");
+        }
+        const orderPayload = parseInput(orderCreateSchema, order);
+        const normalizedCurrency = currency.toUpperCase();
+
+        const paymentIntent = await stripe.paymentIntents.create({
+            amount: normalizedAmount,
+            currency: normalizedCurrency.toLowerCase(),
+            automatic_payment_methods: { enabled: true },
+        });
+        paymentIntentId = paymentIntent.id;
+
+        await dbRun(sql, QUERIES.POST.STRIPE_ORDER_DRAFT, [
+            paymentIntent.id,
+            JSON.stringify(orderPayload),
+            normalizedAmount,
+            normalizedCurrency,
+        ]);
+
+        stripeLog("order_checkout.created", {
+            paymentIntentId: paymentIntent.id,
+            amount: normalizedAmount,
+            currency: normalizedCurrency,
+        });
+        return res.json({ success: true, clientSecret: paymentIntent.client_secret });
+    } catch (err) {
+        if (paymentIntentId) {
+            try {
+                await stripe.paymentIntents.cancel(paymentIntentId);
+            } catch (cancelError) {
+                stripeLog("order_checkout.intent_cancel_failed", stripeErrorDetails(cancelError));
+            }
+        }
+        stripeLog("order_checkout.failed", stripeErrorDetails(err));
+        return errorResponse(res, "Unable to prepare Stripe order checkout.", err);
     }
 };
 

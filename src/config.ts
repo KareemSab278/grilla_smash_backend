@@ -49,6 +49,7 @@ type Config = {
     readonly maxDeliveryDistanceKm: number;
     readonly purgeIntervalHrs: number;
     readonly stripeSecretKey: string;
+    readonly stripeWebhookSecret: string | undefined;
     readonly shift4SecretKey: string | undefined;
     readonly resendApiKey: string;
     readonly emailFrom: string;
@@ -118,6 +119,7 @@ export const CONFIG: Config = {
     branchSettingsAuthEnabled: parseBoolean(process.env.BRANCH_SETTINGS_AUTH_ENABLED, false),
     useStripe: parseBoolean(process.env.USE_STRIPE, true),
     stripeSecretKey: requireEnv("STRIPE_SECRET_KEY"),
+    stripeWebhookSecret: process.env.STRIPE_WEBHOOK_SECRET || undefined,
     maxDeliveryDistanceKm: parseInteger("MAX_DELIVERY_DISTANCE_KM", process.env.MAX_DELIVERY_DISTANCE_KM, DEFAULT_MAX_DELIVERY_DISTANCE_KM, 1, 100),
     purgeIntervalHrs: parseInteger("PURGE_INTERVAL_HRS", process.env.PURGE_INTERVAL_HRS, DEFAULT_PURGE_INTERVAL_HRS, 1, 720),
     shift4SecretKey: process.env.SHIFT4_SECRET_KEY || undefined,
