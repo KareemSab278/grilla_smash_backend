@@ -33,6 +33,7 @@
 
 import express from "express";
 import type { Request, Response } from "express";
+import { CONFIG } from "../config";
 import { QUERIES } from "../queries/queries";
 import sql, { dbAll, dbGet, dbRun, transaction } from "../database/db";
 import type { Db } from "../database/db";
@@ -87,6 +88,27 @@ type CreateOrderResponse = {
 
 // what the kitchen / KDS still has to deal with
 const ACTIVE_STATUSES: readonly OrderStatus[] = ["PENDING", "ACCEPTED", "PREPARING", "READY"];
+
+const orderLog = (event: string, details: Record<string, unknown>): void => {
+    if (!CONFIG.isDevelopment) return;
+    console.info(`[orders] ${event}`, details);
+};
+
+const databaseErrorDetails = (err: unknown): Record<string, unknown> => {
+    const details: Record<string, unknown> = {
+        errorType: err instanceof Error ? err.name : "UnknownError",
+    };
+
+    if (err !== null && typeof err === "object") {
+        const metadata = err as Record<string, unknown>;
+        for (const key of ["code", "table_name", "column_name", "constraint_name"] as const) {
+            const value = metadata[key];
+            if (typeof value === "string") details[key] = value;
+        }
+    }
+
+    return details;
+};
 
 // ========================================
 // READ
@@ -345,8 +367,18 @@ export const insertItems = async (db: Db, orderId: string, items: readonly Price
 const createOrder = async (req: Request, res: Response<CreateOrderResponse>): Promise<void> => {
     const data = parseInput(orderCreateSchema, req.body);
     const payRef = data.payment?.payment_reference;
-    
-    if (payRef === undefined || payRef === null || payRef.trim() === "") {
+
+    orderLog("create.received", {
+        branchId: data.branch_id,
+        orderType: data.order_type,
+        hasPayment: Boolean(data.payment),
+        hasPaymentReference: Boolean(payRef?.trim()),
+        paymentProvider: data.payment?.provider ?? null,
+        paymentReference: payRef ?? null,
+    });
+
+    if (data.payment && !payRef?.trim()) {
+        orderLog("payment_reference.missing", { branchId: data.branch_id });
         throw new Error("Payment reference is required when payment is provided");
     }
 
@@ -387,6 +419,14 @@ const createOrder = async (req: Request, res: Response<CreateOrderResponse>): Pr
             "order number"
         );
 
+        orderLog("db.insert.attempt", {
+            branchId: data.branch_id,
+            orderNumber: next.next_number,
+            itemCount: items.length,
+            offerCount: offers.bundles.length,
+            hasPayment: Boolean(data.payment),
+            paymentReference: payRef ?? null,
+        });
         const order = requireRow(
             await dbGet<OrderRow>(tx, QUERIES.POST.ORDER, [
                 newId(),
@@ -428,6 +468,21 @@ const createOrder = async (req: Request, res: Response<CreateOrderResponse>): Pr
         }
 
         return order;
+    }).catch((err: unknown) => {
+        if (CONFIG.isDevelopment) {
+            console.error("[orders] db.transaction.failed", {
+                branchId: data.branch_id,
+                ...databaseErrorDetails(err),
+            });
+        }
+        throw err;
+    });
+
+    orderLog("db.insert.committed", {
+        branchId: data.branch_id,
+        orderId: created.id,
+        orderNumber: created.order_number,
+        paymentReference: payRef ?? null,
     });
 
     notifyKdsOfNewOrder(created);

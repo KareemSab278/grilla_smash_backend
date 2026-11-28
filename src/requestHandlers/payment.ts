@@ -60,10 +60,13 @@ const errorResponse = (res: Response, error: string, err: unknown) => {
     return res.status(status).json(body);
 };
 
-const stripeLog = (event: string, details: Record<string, unknown>): void => {
+const paymentLog = (provider: "stripe" | "shift4", event: string, details: Record<string, unknown>): void => {
     if (!CONFIG.isDevelopment) return;
-    console.info(`[stripe] ${event}`, details);
+    console.info(`[${provider}] ${event}`, details);
 };
+
+const stripeLog = (event: string, details: Record<string, unknown>): void => paymentLog("stripe", event, details);
+const shift4Log = (event: string, details: Record<string, unknown>): void => paymentLog("shift4", event, details);
 
 const stripeErrorDetails = (err: unknown): Record<string, unknown> => {
     const details: Record<string, unknown> = {
@@ -168,9 +171,11 @@ const getShift4CheckoutCallback = async (req: Request, res: Response) => {
         const shift4ChargeId = body.shift4ChargeId || body.chargeId || body.id || body.charge?.id;
 
         if (!shift4ChargeId) {
+            shift4Log("charge.retrieve.rejected", { reason: "missing_charge_id" });
             return res.status(400).json({ success: false, error: "Missing shift4ChargeId" });
         }
 
+        shift4Log("charge.retrieve.started", { chargeId: shift4ChargeId });
         const charge = await requireShift4().charges.get(shift4ChargeId);
 
         const response: healthyResponse = {
@@ -181,8 +186,15 @@ const getShift4CheckoutCallback = async (req: Request, res: Response) => {
             status: charge.status,
         };
 
+        shift4Log("charge.retrieve.completed", {
+            chargeId: charge.id,
+            paymentStatus: charge.status,
+            amount: charge.amount,
+            currency: charge.currency,
+        });
         return res.json(response);
     } catch (err) {
+        shift4Log("charge.retrieve.failed", stripeErrorDetails(err));
         return errorResponse(res, "Unable to verify charge.", err);
     }
 };
@@ -206,6 +218,10 @@ const getShift4CheckoutSession = async (req: Request, res: Response) => {
         const request = buildCheckoutRequest({ amount, currency });
 
         const clientSecret = requireShift4().checkoutRequest.sign(request);
+        shift4Log("checkout_request.created", {
+            amount: request.charge.amount,
+            currency: request.charge.currency,
+        });
 
         return res.json({ success: true, clientSecret });
     } catch (err) {
@@ -232,6 +248,7 @@ const getStripeCheckoutSession = async (req: Request, res: Response) => {
         stripeLog("payment_intent.create.succeeded", {
             paymentIntentId: paymentIntent.id,
             status: paymentIntent.status,
+            paid: paymentIntent.status === "succeeded",
             hasClientSecret: Boolean(paymentIntent.client_secret),
         });
         return res.json({ success: true, clientSecret: paymentIntent.client_secret });
@@ -255,18 +272,25 @@ const handleShift4Charge = async (req: Request, res: Response) => {
         const { amount, currency, token, card, customerId } = req.body;
 
         if (!amount || amount <= 0) {
+            shift4Log("charge.create.rejected", { reason: "invalid_amount" });
             return res.status(400).json({ success: false, error: "Invalid amount" });
         }
         if (!currency) {
+            shift4Log("charge.create.rejected", { reason: "missing_currency" });
             return res.status(400).json({ success: false, error: "Currency is required" });
         }
 
         const chargeParams = buildChargeParams({ amount, currency, token, card, customerId });
 
         if (!chargeParams.card) {
+            shift4Log("charge.create.rejected", { reason: "missing_card_or_token" });
             return res.status(400).json({ success: false, error: "Card or token is required" });
         }
 
+        shift4Log("charge.create.started", {
+            amount: chargeParams.amount,
+            currency: chargeParams.currency,
+        });
         const charge = await requireShift4().charges.create(chargeParams);
         const response: healthyResponse = {
             success: true,
@@ -276,8 +300,15 @@ const handleShift4Charge = async (req: Request, res: Response) => {
             status: charge.status,
         };
 
+        shift4Log("charge.create.completed", {
+            chargeId: charge.id,
+            paymentStatus: charge.status,
+            amount: charge.amount,
+            currency: charge.currency,
+        });
         return res.json(response);
     } catch (err) {
+        shift4Log("charge.create.failed", stripeErrorDetails(err));
         return errorResponse(res, "Unable to create charge.", err);
     }
 };
@@ -322,6 +353,7 @@ const getStripeCheckoutCallback = async (req: Request, res: Response) => {
             stripeLog("checkout_session.retrieve.succeeded", {
                 sessionId: session.id,
                 paymentStatus: session.payment_status,
+                paid: session.payment_status === "paid",
                 status: response.status,
             });
             return res.json(response);
@@ -349,6 +381,7 @@ const getStripeCheckoutCallback = async (req: Request, res: Response) => {
         stripeLog("payment_intent.retrieve.succeeded", {
             paymentIntentId: paymentIntent.id,
             paymentStatus: paymentIntent.status,
+            paid: paymentIntent.status === "succeeded",
             status: response.status,
         });
         return res.json(response);
@@ -400,6 +433,7 @@ const handleStripeCharge = async (req: Request, res: Response) => {
         stripeLog("payment_intent.charge.succeeded", {
             paymentIntentId: paymentIntent.id,
             paymentStatus: paymentIntent.status,
+            paid: paymentIntent.status === "succeeded",
             status: response.status,
         });
         return res.json(response);
